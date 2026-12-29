@@ -33,16 +33,23 @@ button{font:700 1rem sans-serif;margin:4px;padding:12px 16px;background:#0e2233;
 #turn:not(:empty),#results:not(:empty){background:#05080ce6;border-radius:10px;padding:8px}
 #results button{display:block;width:calc(100% - 16px);font-size:.85rem}
 #q{font-size:1rem;width:55%;max-width:420px;padding:11px;background:#0e2233;color:#e8fbff;border:2px solid #35e0ff}
+#me{position:static;margin:0;left:auto;top:auto}
+#panel{position:fixed;z-index:5;left:10px;right:10px;top:80px;bottom:190px;max-width:460px;margin:auto;overflow:auto;background:#05080cf2;border:2px solid #35e0ff;border-radius:10px;padding:10px}
+#panel[hidden],#recenter[hidden]{display:none}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid #1f5570}
+.row span{flex:1}
+#info button{padding:9px 11px}
 </style>
 </head>
 <body>
-<div id="dial"><div id="map"></div><div id="me"></div><div id="ring"><div id="north"></div></div></div>
+<div id="dial"><div id="map"></div><div id="ring"><div id="north"></div></div></div>
 <div id="speed"><span id="mph">0</span> mph</div>
 <div id="turn"></div>
+<div id="panel" hidden></div>
 <div id="info">
   <div id="results"></div>
   <div><input id="q" placeholder="Where to?" enterkeyhint="search"><button id="go">Go</button><button id="clear">✕</button></div>
-  <button id="start">Start GPS</button><button id="in">+</button><button id="out">−</button><button id="full">Full screen</button>
+  <button id="start">Start GPS</button><button id="in">+</button><button id="out">−</button><button id="full">Full screen</button><br><button id="recenter" hidden>Recenter</button><button id="list">Turns &amp; stops</button><button id="heading">Heading up</button><button id="lock">Rotate: auto</button>
   <div id="msg">Tap Start GPS and allow location.</div>
   <div id="credit"><a href="https://openfreemap.org">OpenFreeMap</a> © <a href="https://www.openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>. Routing by OSRM</div>
 </div>
@@ -52,7 +59,7 @@ const road=(id,classes,width)=>({id,type:'line',source:'m','source-layer':'trans
   filter:['match',['get','class'],classes,true,false],
   layout:{'line-cap':'round','line-join':'round'},
   paint:{'line-color':'#dffbf8','line-width':['interpolate',['exponential',1.5],['zoom'],13,width/3,18,width*2]}});
-const map=new maplibregl.Map({container:'map',center:[-98.5,39.8],zoom:3,interactive:false,attributionControl:false,
+const map=new maplibregl.Map({container:'map',center:[-98.5,39.8],zoom:3,dragRotate:false,pitchWithRotate:false,maxZoom:18,attributionControl:false,
   style:{version:8,sources:{m:{type:'vector',url:'https://tiles.openfreemap.org/planet'}},layers:[
     {id:'bg',type:'background',paint:{'background-color':'#0c1a24'}},
     {id:'water',type:'fill',source:'m','source-layer':'water',paint:{'fill-color':'#173b55'}},
@@ -61,124 +68,175 @@ const map=new maplibregl.Map({container:'map',center:[-98.5,39.8],zoom:3,interac
     road('mid',['tertiary','secondary'],5),
     road('big',['primary','trunk','motorway'],7)
   ]}});
+map.touchZoomRotate.disableRotation();
 new ResizeObserver(()=>map.resize()).observe($('map'));
-let watch=null,prev=null,bearing=0,zoom=16.5,lock=null;
+const arrow=document.createElement('div');arrow.id='me';
+const marker=new maplibregl.Marker({element:arrow,rotationAlignment:'map'});
+let watch=null,prev=null,bearing=0,zoom=16.5,me=null,follow=true,northUp=false,locks=0;
+let stops=[],path=null,turns=[],asked=0,job=0,at=0;
+const meters=(a,b)=>new maplibregl.LngLat(...a).distanceTo(new maplibregl.LngLat(...b));
+const dist=m=>{const ft=m*3.281;return ft>1000?(ft/5280).toFixed(1)+' mi':Math.round(ft/50)*50+' ft'};
+function camera(){
+  if(follow&&me)map.easeTo({center:me,bearing:northUp?0:bearing,zoom,duration:900,easing:t=>t});
+}
+map.on('rotate',()=>$('ring').style.transform='rotate('+(-map.getBearing())+'deg)');
+function pause(e){if(e.originalEvent&&me){follow=false;map.stop();$('recenter').hidden=false}}
+map.on('dragstart',pause);map.on('zoomstart',pause);
+map.on('zoomend',e=>{if(e.originalEvent)zoom=map.getZoom()});
 function toBearing(a,b){
   const r=Math.PI/180,dl=(b[0]-a[0])*r,p=a[1]*r,q=b[1]*r;
   return Math.atan2(Math.sin(dl)*Math.cos(q),Math.cos(p)*Math.sin(q)-Math.sin(p)*Math.cos(q)*Math.cos(dl))/r;
 }
 function update(pos){
   const c=pos.coords,here=[c.longitude,c.latitude],speed=c.speed||0;
-  const moved=prev?new maplibregl.LngLat(...prev).distanceTo(new maplibregl.LngLat(...here)):0;
+  const moved=prev?meters(prev,here):0;
   if(speed>1.5&&c.heading!=null&&!isNaN(c.heading))bearing=c.heading;
   else if(moved>8)bearing=toBearing(prev,here);
   if(!prev||moved>8)prev=here;
-  me=here;track();
-  map.easeTo({center:here,bearing,zoom,duration:900,easing:t=>t});
-  $('north').parentNode.style.transform='rotate('+(-bearing)+'deg)';
+  me=here;marker.setLngLat(me).setRotation(bearing).addTo(map);
+  camera();
   $('mph').textContent=Math.round(speed*2.237);
   $('msg').textContent='GPS accuracy: '+Math.round(c.accuracy*3.281)+' ft';
+  track();
 }
-async function awake(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+async function awake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(watch!=null&&document.visibilityState==='visible')awake()});
+const full=()=>document.documentElement.requestFullscreen?.()??Promise.resolve();
 $('start').onclick=()=>{
   if(!navigator.geolocation){$('msg').textContent='This browser has no location support. Open the page in Chrome.';return}
   if(watch!=null)navigator.geolocation.clearWatch(watch);
   $('msg').textContent='Finding you…';
-  awake();document.documentElement.requestFullscreen?.().catch(()=>{});
+  awake();full().catch(()=>{});
   watch=navigator.geolocation.watchPosition(update,
     e=>{$('msg').textContent=e.code===1?'Location is blocked. Allow it for this site in Chrome settings.':'No GPS signal yet. Try near a window or outside.'},
     {enableHighAccuracy:true,maximumAge:1000,timeout:20000});
 };
-$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():full();
 $('in').onclick=()=>{zoom=Math.min(18,zoom+.5);map.zoomTo(zoom)};
 $('out').onclick=()=>{zoom=Math.max(13,zoom-.5);map.zoomTo(zoom)};
-let me=null,dest=null,path=null,turns=[],asked=0,job=0;
-const meters=(a,b)=>new maplibregl.LngLat(...a).distanceTo(new maplibregl.LngLat(...b));
+$('recenter').onclick=()=>{follow=true;zoom=Math.max(15,zoom);$('recenter').hidden=true;camera()};
+$('heading').onclick=()=>{northUp=!northUp;$('heading').textContent=northUp?'North up':'Heading up';if(follow)camera();else map.easeTo({bearing:northUp?0:bearing})};
+$('lock').onclick=async()=>{
+  locks=(locks+1)%3;const mode=['auto','portrait','landscape'][locks];
+  try{
+    if(locks){await full();await screen.orientation.lock(mode)}else screen.orientation.unlock();
+    $('lock').textContent='Rotate: '+mode;
+  }catch(e){locks=0;$('lock').textContent='Rotate: auto';$('msg').textContent='This screen will not allow a rotation lock.'}
+};
 const line=c=>({type:'Feature',geometry:{type:'LineString',coordinates:c}});
-const dot=c=>({type:'FeatureCollection',features:c?[{type:'Feature',geometry:{type:'Point',coordinates:c}}]:[]});
+const dots=()=>({type:'FeatureCollection',features:stops.map(x=>({type:'Feature',geometry:{type:'Point',coordinates:x.pos}}))});
 map.on('load',()=>{
   map.addSource('route',{type:'geojson',data:line(path||[])});
-  map.addSource('dest',{type:'geojson',data:dot(dest)});
-  map.addLayer({id:'glow',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#35e0ff','line-width':22,'line-blur':12}});
-  map.addLayer({id:'route',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#35e0ff','line-width':9}});
-  map.addLayer({id:'dest',type:'circle',source:'dest',paint:{'circle-radius':13,'circle-color':'#a99bff','circle-stroke-width':4,'circle-stroke-color':'#0c1a24'}});
+  map.addSource('stops',{type:'geojson',data:dots()});
+  const l={'line-cap':'round','line-join':'round'};
+  map.addLayer({id:'glow',type:'line',source:'route',layout:l,paint:{'line-color':'#35e0ff','line-width':22,'line-blur':12}});
+  map.addLayer({id:'route',type:'line',source:'route',layout:l,paint:{'line-color':'#35e0ff','line-width':9}});
+  map.addLayer({id:'stops',type:'circle',source:'stops',paint:{'circle-radius':13,'circle-color':'#a99bff','circle-stroke-width':4,'circle-stroke-color':'#0c1a24'}});
 });
 function show(){
   map.getSource('route')?.setData(line(path||[]));
-  map.getSource('dest')?.setData(dot(dest));
+  map.getSource('stops')?.setData(dots());
 }
 function words(m,name){
   const on=name?' onto '+name:'',mod=m.modifier||'';
-  if(m.type==='arrive')return 'Arrive';
   if(m.type.includes('roundabout')||m.type==='rotary')return 'Roundabout, exit '+(m.exit||'ahead')+on;
   if(mod==='uturn')return 'Make a U-turn'+on;
-  const arrow=mod.includes('left')?'↰ ':mod.includes('right')?'↱ ':'↑ ';
-  if(m.type==='off ramp')return arrow+'Take the exit'+on;
-  if(m.type==='merge')return arrow+'Merge'+on;
-  if(m.type==='fork')return arrow+'Keep '+mod+on;
-  return arrow+(mod==='straight'||!mod?'Continue':'Turn '+mod)+on;
+  const a=mod.includes('left')?'↰ ':mod.includes('right')?'↱ ':'↑ ';
+  if(m.type==='off ramp')return a+'Take the exit'+on;
+  if(m.type==='merge')return a+'Merge'+on;
+  if(m.type==='fork')return a+'Keep '+mod+on;
+  return a+(mod==='straight'||!mod?'Continue':'Turn '+mod)+on;
 }
 function nearest(p){
   const kx=111320*Math.cos(p[1]*Math.PI/180),ky=110540;
   let best={off:Infinity,i:0};
-  for(let i=0;i<path.length-1;i++){
+  // search forward from the last match so a later leg on the same road isn't picked early
+  for(let i=Math.max(0,at-3);i<path.length-1;i++){
     const ax=(path[i][0]-p[0])*kx,ay=(path[i][1]-p[1])*ky,dx=(path[i+1][0]-p[0])*kx-ax,dy=(path[i+1][1]-p[1])*ky-ay;
     const t=Math.max(0,Math.min(1,-(ax*dx+ay*dy)/(dx*dx+dy*dy||1))),off=Math.hypot(ax+t*dx,ay+t*dy);
-    if(off<best.off)best={off,i};
+    if(off<best.off-5)best={off,i};
   }
   return best;
 }
 async function getRoute(){
   asked=Date.now();const mine=++job;
   try{
-    const r=await fetch('https://router.project-osrm.org/route/v1/driving/'+me+';'+dest+'?overview=full&geometries=geojson&steps=true');
+    const r=await fetch('https://router.project-osrm.org/route/v1/driving/'+[me,...stops.map(x=>x.pos)].join(';')+'?overview=full&geometries=geojson&steps=true');
     const j=await r.json();
     if(mine!==job)return;
     if(!j.routes?.length)throw 0;
-    path=j.routes[0].geometry.coordinates;
+    path=j.routes[0].geometry.coordinates;at=0;turns=[];
     let from=0;
-    turns=j.routes[0].legs[0].steps.slice(1).map(step=>{
+    j.routes[0].legs.forEach((leg,n)=>leg.steps.slice(1).forEach(step=>{
       let i=from,best=Infinity;
       for(let k=from;k<path.length;k++){const d=meters(path[k],step.maneuver.location);if(d<best){best=d;i=k}if(d<1)break}
-      from=i;return {i,text:words(step.maneuver,step.name)};
-    });
+      from=i;
+      const text=step.maneuver.type==='arrive'?'Arrive at '+stops[n].name:words(step.maneuver,step.name);
+      turns.push({i,text});
+    }));
     show();track();
   }catch(e){if(mine===job)$('turn').textContent='Could not get a route. Retrying as you move.'}
 }
+function ahead(){
+  let d=meters(me,path[Math.min(at+1,path.length-1)]),k=at+1;
+  return turns.filter(t=>t.i>at).map(t=>{for(;k<t.i;k++)d+=meters(path[k],path[k+1]);return {text:t.text,d}});
+}
 function track(){
-  if(!dest||!me)return;
-  if(meters(me,dest)<40){stop();$('turn').textContent='You have arrived';return}
+  if(!stops.length||!me)return;
+  if(meters(me,stops[0].pos)<40){
+    const done=stops.shift();
+    if(stops.length)changed();else{clearRoute();$('turn').textContent='You have arrived at '+done.name}
+    return;
+  }
   const n=path?nearest(me):null;
   if(!n||n.off>60){if(Date.now()-asked>15000)getRoute();return}
-  const next=turns.find(t=>t.i>n.i);
-  if(!next){$('turn').textContent='Destination ahead';return}
-  let d=meters(me,path[n.i+1]);
-  for(let k=n.i+1;k<next.i;k++)d+=meters(path[k],path[k+1]);
-  const ft=d*3.281,far=ft>1000?(ft/5280).toFixed(1)+' mi':Math.round(ft/50)*50+' ft';
-  $('turn').textContent=next.text+' in '+far;
+  at=n.i;
+  const next=ahead()[0];
+  $('turn').textContent=next?next.text+' in '+dist(next.d):'Destination ahead';
+  if(!$('panel').hidden)draw();
 }
-function stop(){job++;dest=path=null;turns=[];$('turn').textContent='';$('results').textContent='';show()}
+function clearRoute(){job++;stops=[];path=null;turns=[];at=0;$('turn').textContent='';$('results').textContent='';show();draw()}
+function changed(){
+  if(!stops.length){clearRoute();return}
+  path=null;turns=[];at=0;$('turn').textContent='Getting route…';show();draw();getRoute();
+}
+function row(text,...buttons){
+  const div=document.createElement('div');div.className='row';
+  const span=document.createElement('span');span.textContent=text;div.append(span);
+  for(const [label,fn] of buttons){const b=document.createElement('button');b.textContent=label;b.onclick=fn;div.append(b)}
+  $('panel').append(div);
+}
+function draw(){
+  const p=$('panel'),top=p.scrollTop;p.textContent='';
+  row('Stops',['Close',()=>p.hidden=true]);
+  if(!stops.length)row('None yet. Search "Where to?" to add one.');
+  stops.forEach((x,i)=>row((i+1)+'. '+x.name,
+    ...(i?[['↑',()=>{[stops[i-1],stops[i]]=[stops[i],stops[i-1]];changed()}]]:[]),
+    ['✕',()=>{stops.splice(i,1);changed()}]));
+  if(path&&me){row('Turns ahead');for(const t of ahead())row(t.text+' · '+dist(t.d))}
+  p.scrollTop=top;
+}
+$('list').onclick=()=>{$('panel').hidden=!$('panel').hidden;draw()};
 async function search(){
   const text=$('q').value.trim();
   if(!text)return;
   if(!me){$('msg').textContent='Tap Start GPS first and wait for your location.';return}
-  $('q').blur();$('results').textContent='Searching…';
+  $('q').blur();$('panel').hidden=true;$('results').textContent='Searching…';
   const box=[me[0]-.5,me[1]+.5,me[0]+.5,me[1]-.5];
   try{
     const r=await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=3&viewbox='+box+'&q='+encodeURIComponent(text));
     const found=await r.json();
     $('results').textContent=found.length?'':'No match. Try a street address with the city.';
     for(const f of found){
-      const b=document.createElement('button');b.textContent=f.display_name;
-      b.onclick=()=>{stop();dest=[+f.lon,+f.lat];show();$('turn').textContent='Getting route…';getRoute()};
+      const b=document.createElement('button');b.textContent='Add: '+f.display_name;
+      b.onclick=()=>{stops.push({pos:[+f.lon,+f.lat],name:f.display_name.split(',').slice(0,2).join(',')});$('results').textContent='';$('q').value='';changed()};
       $('results').appendChild(b);
     }
   }catch(e){$('results').textContent='Search failed. Check your connection.'}
 }
 $('go').onclick=search;
 $('q').onkeydown=e=>{if(e.key==='Enter')search()};
-$('clear').onclick=()=>{stop();$('q').value=''};
+$('clear').onclick=()=>{clearRoute();$('q').value=''};
 </script>
 </body>
 </html>
