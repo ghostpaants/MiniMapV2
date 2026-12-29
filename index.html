@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#05080c">
+<title>Street minimap GPS</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+html,body{margin:0;height:100%;background:#05080c;color:#e8fbff;font-family:sans-serif}
+body{display:flex;align-items:center;justify-content:center;height:100dvh;overflow:hidden}
+#dial{position:relative;width:min(96vw,calc(100dvh - 170px));aspect-ratio:1}
+#map{position:absolute;inset:0;border-radius:50%;overflow:hidden;border:12px solid #f2ffff;box-shadow:0 0 24px #bff;background:#0c1a24}
+#me{position:absolute;left:50%;top:50%;width:34px;height:38px;margin:-19px 0 0 -17px;background:#c6ff9a;clip-path:polygon(50% 0,100% 100%,50% 76%,0 100%)}
+#ring{position:absolute;inset:0;pointer-events:none}
+#north{position:absolute;left:50%;top:-12px;margin-left:-20px;border:20px solid transparent;border-top:0;border-bottom:34px solid #ffd45c}
+#speed{position:fixed;top:12px;left:16px}
+#info{position:fixed;left:0;right:0;bottom:6px;text-align:center}
+#mph{font:italic 700 3rem sans-serif;color:#ffb020}
+button{font:700 1rem sans-serif;margin:4px;padding:12px 16px;background:#0e2233;color:#e8fbff;border:2px solid #35e0ff}
+#msg{font-size:.9rem;padding:0 12px}
+#credit{font-size:.7rem;opacity:.7}
+#credit a{color:inherit}
+#dial{position:fixed;inset:0;width:auto;aspect-ratio:auto}
+#map{border:0;border-radius:0;box-shadow:none}
+#ring{inset:auto;top:calc(env(safe-area-inset-top,0px) + 14px);right:14px;width:58px;height:58px;border-radius:50%;background:#05080ccc}
+#north{top:6px;margin-left:-11px;border-width:0 11px 22px}
+#speed{top:calc(env(safe-area-inset-top,0px) + 14px);background:#05080ccc;padding:4px 14px;border-radius:10px}
+#info{bottom:env(safe-area-inset-bottom,0px);background:#05080ccc;padding:4px 0}
+</style>
+</head>
+<body>
+<div id="dial"><div id="map"></div><div id="me"></div><div id="ring"><div id="north"></div></div></div>
+<div id="speed"><span id="mph">0</span> mph</div>
+<div id="info">
+  <button id="start">Start GPS</button><button id="in">+</button><button id="out">−</button><button id="full">Full screen</button>
+  <div id="msg">Tap Start GPS and allow location.</div>
+  <div id="credit"><a href="https://openfreemap.org">OpenFreeMap</a> © <a href="https://www.openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const road=(id,classes,width)=>({id,type:'line',source:'m','source-layer':'transportation',
+  filter:['match',['get','class'],classes,true,false],
+  layout:{'line-cap':'round','line-join':'round'},
+  paint:{'line-color':'#dffbf8','line-width':['interpolate',['exponential',1.5],['zoom'],13,width/3,18,width*2]}});
+const map=new maplibregl.Map({container:'map',center:[-98.5,39.8],zoom:3,interactive:false,attributionControl:false,
+  style:{version:8,sources:{m:{type:'vector',url:'https://tiles.openfreemap.org/planet'}},layers:[
+    {id:'bg',type:'background',paint:{'background-color':'#0c1a24'}},
+    {id:'water',type:'fill',source:'m','source-layer':'water',paint:{'fill-color':'#173b55'}},
+    {id:'bld',type:'fill',source:'m','source-layer':'building',paint:{'fill-color':'#35665e'}},
+    road('small',['minor','service','track'],3),
+    road('mid',['tertiary','secondary'],5),
+    road('big',['primary','trunk','motorway'],7)
+  ]}});
+new ResizeObserver(()=>map.resize()).observe($('map'));
+let watch=null,prev=null,bearing=0,zoom=16.5,lock=null;
+function toBearing(a,b){
+  const r=Math.PI/180,dl=(b[0]-a[0])*r,p=a[1]*r,q=b[1]*r;
+  return Math.atan2(Math.sin(dl)*Math.cos(q),Math.cos(p)*Math.sin(q)-Math.sin(p)*Math.cos(q)*Math.cos(dl))/r;
+}
+function update(pos){
+  const c=pos.coords,here=[c.longitude,c.latitude],speed=c.speed||0;
+  const moved=prev?new maplibregl.LngLat(...prev).distanceTo(new maplibregl.LngLat(...here)):0;
+  if(speed>1.5&&c.heading!=null&&!isNaN(c.heading))bearing=c.heading;
+  else if(moved>8)bearing=toBearing(prev,here);
+  if(!prev||moved>8)prev=here;
+  map.easeTo({center:here,bearing,zoom,duration:900,easing:t=>t});
+  $('north').parentNode.style.transform='rotate('+(-bearing)+'deg)';
+  $('mph').textContent=Math.round(speed*2.237);
+  $('msg').textContent='GPS accuracy: '+Math.round(c.accuracy*3.281)+' ft';
+}
+async function awake(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(watch!=null&&document.visibilityState==='visible')awake()});
+$('start').onclick=()=>{
+  if(!navigator.geolocation){$('msg').textContent='This browser has no location support. Open the page in Chrome.';return}
+  if(watch!=null)navigator.geolocation.clearWatch(watch);
+  $('msg').textContent='Finding you…';
+  awake();document.documentElement.requestFullscreen?.().catch(()=>{});
+  watch=navigator.geolocation.watchPosition(update,
+    e=>{$('msg').textContent=e.code===1?'Location is blocked. Allow it for this site in Chrome settings.':'No GPS signal yet. Try near a window or outside.'},
+    {enableHighAccuracy:true,maximumAge:1000,timeout:20000});
+};
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
+$('in').onclick=()=>{zoom=Math.min(18,zoom+.5);map.zoomTo(zoom)};
+$('out').onclick=()=>{zoom=Math.max(13,zoom-.5);map.zoomTo(zoom)};
+</script>
+</body>
+</html>
